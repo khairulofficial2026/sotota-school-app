@@ -323,11 +323,23 @@ function renderShell() {
   nav.innerHTML = NAV[session.role].map(([key, label]) =>
     '<button type="button" class="nav-btn' + (key === currentView ? ' active' : '') + '" data-view="' + key + '">' + label + '</button>').join('');
   nav.querySelectorAll('.nav-btn').forEach((b) => {
-    b.addEventListener('click', () => { currentView = b.dataset.view; renderShell(); });
+    b.addEventListener('click', () => {
+      if (currentView === b.dataset.view) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+      currentView = b.dataset.view;
+      nav.querySelectorAll('.nav-btn').forEach((x) => x.classList.toggle('active', x === b));
+      b.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+      renderView();
+      window.scrollTo(0, 0);
+    });
   });
   renderView();
 }
-function go(view) { currentView = view; renderShell(); window.scrollTo(0, 0); }
+function go(view) {
+  currentView = view;
+  document.querySelectorAll('#mainNav .nav-btn').forEach((x) => x.classList.toggle('active', x.dataset.view === view));
+  renderView();
+  window.scrollTo(0, 0);
+}
 function renderView() {
   const views = {
     dashboard: viewDashboard, students: viewStudents, teachers: viewTeachers,
@@ -336,7 +348,11 @@ function renderView() {
     books: viewBooks, questions: viewQuestions, admit: viewAdmit, seat: viewSeat,
     settings: viewSettings
   };
-  (views[currentView] || viewDashboard)(document.getElementById('view'));
+  const vEl = document.getElementById('view');
+  (views[currentView] || viewDashboard)(vEl);
+  vEl.classList.remove('view-enter');
+  void vEl.offsetWidth;
+  vEl.classList.add('view-enter');
 }
 function pageHead(title, sub) {
   return '<h1 class="page-title">' + esc(title) + '</h1>' + (sub ? '<p class="page-sub">' + esc(sub) + '</p>' : '');
@@ -517,7 +533,7 @@ function viewAttendance(v) {
     '<div class="card"><div class="row">' +
     '<div><label class="f">শ্রেণি</label><select id="attCls">' + classOptions(cls) + '</select></div>' +
     '<div><label class="f">তারিখ</label><input type="date" id="attDate" value="' + date + '"></div></div>' +
-    '<p style="margin:12px 0 0">উপস্থিত <strong>' + bn(present) + '</strong> • অনুপস্থিত <strong>' + bn(marked - present) +
+    '<p id="attCounts" style="margin:12px 0 0">উপস্থিত <strong>' + bn(present) + '</strong> • অনুপস্থিত <strong>' + bn(marked - present) +
     '</strong> • বাকি <strong>' + bn(students.length - marked) + '</strong> জন</p>' +
     '<div class="actions"><button class="btn btn-secondary btn-small" id="attAllP" type="button">সবাই উপস্থিত</button>' +
     '<button class="btn btn-small" id="attSave" type="button">হাজিরা সেভ করুন</button></div>' +
@@ -538,17 +554,31 @@ function viewAttendance(v) {
     }).join('') + '</table></div></div>';
   document.getElementById('attCls').addEventListener('change', (e) => { ui.attCls = e.target.value; renderView(); });
   document.getElementById('attDate').addEventListener('change', (e) => { ui.attDate = e.target.value; renderView(); });
+  const refreshAttCounts = () => {
+    const r = DB.attendance[key] || {};
+    const mk = students.filter((s) => r[s.id]).length;
+    const pr = students.filter((s) => r[s.id] === 'P').length;
+    const el = document.getElementById('attCounts');
+    if (el) el.innerHTML = 'উপস্থিত <strong>' + bn(pr) + '</strong> • অনুপস্থিত <strong>' + bn(mk - pr) +
+      '</strong> • বাকি <strong>' + bn(students.length - mk) + '</strong> জন';
+  };
   v.querySelectorAll('[data-att]').forEach((b) => b.addEventListener('click', () => {
     const [sid, val] = b.dataset.att.split('|');
     if (!DB.attendance[key]) DB.attendance[key] = {};
-    DB.attendance[key][sid] = DB.attendance[key][sid] === val ? undefined : val;
-    if (!DB.attendance[key][sid]) delete DB.attendance[key][sid];
-    saveDB(); renderView();
+    const next = DB.attendance[key][sid] === val ? null : val;
+    if (next) DB.attendance[key][sid] = next; else delete DB.attendance[key][sid];
+    b.parentElement.querySelectorAll('.att-btn').forEach((x) => {
+      x.classList.toggle('on', x.dataset.att === sid + '|' + next);
+    });
+    refreshAttCounts();
+    saveDB();
   }));
   document.getElementById('attAllP').addEventListener('click', () => {
     if (!DB.attendance[key]) DB.attendance[key] = {};
     students.forEach((s) => { DB.attendance[key][s.id] = 'P'; });
-    saveDB(); renderView();
+    v.querySelectorAll('.att-btn').forEach((x) => x.classList.toggle('on', x.classList.contains('present')));
+    refreshAttCounts();
+    saveDB();
   });
   document.getElementById('attSave').addEventListener('click', () => { saveDB(); toast('হাজিরা সেভ হয়েছে ✓'); });
 }

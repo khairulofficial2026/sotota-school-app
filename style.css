@@ -5,7 +5,9 @@
   --blue:#1d6fb8; --radius:14px;
 }
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+*{-webkit-tap-highlight-color:transparent}
+button,a,select,input,textarea{touch-action:manipulation}
 body{
   margin:0; background:var(--bg); color:var(--ink);
   font-family:"Noto Sans Bengali","Hind Siliguri","SolaimanLipi",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
@@ -30,8 +32,9 @@ button,input,select,textarea{font:inherit}
 
 /* Nav */
 #mainNav{
-  display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;
+  display:flex;gap:8px;overflow-x:auto;padding:10px 12px;margin:0 -12px;
   -webkit-overflow-scrolling:touch;scrollbar-width:none;
+  position:sticky;top:0;z-index:50;background:var(--bg);
 }
 #mainNav::-webkit-scrollbar{display:none}
 .nav-btn{
@@ -84,7 +87,8 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--green);border-co
   border:1.5px solid var(--green);background:var(--green);color:#fff;font-weight:700;
   padding:13px 20px;border-radius:11px;cursor:pointer;min-height:50px;text-decoration:none;
 }
-.btn:active{transform:scale(.98)}
+.btn,.nav-btn,.chip,.att-btn,.role-tabs button,.quick button{transition:background-color .16s ease,color .16s ease,border-color .16s ease,transform .1s ease}
+.btn:active,.nav-btn:active,.chip:active,.att-btn:active,.role-tabs button:active,.quick button:active{transform:scale(.96)}
 .btn-secondary{background:#fff;color:var(--green)}
 .btn-danger{background:#fff;border-color:var(--red);color:var(--red)}
 .btn-ghost{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.5);color:#fff;min-height:42px;padding:9px 14px}
@@ -151,6 +155,21 @@ td.num,th.num{text-align:center}
 }
 #appFooter{color:var(--muted);font-size:13.5px;text-align:center;padding:10px 8px 0}
 #printArea{display:none}
+
+/* Smooth page change */
+@keyframes viewIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#view.view-enter{animation:viewIn .22s ease both}
+#view.view-enter .card{animation:viewIn .26s ease both}
+#view.view-enter .card:nth-child(2){animation-delay:.03s}
+#view.view-enter .card:nth-child(3){animation-delay:.06s}
+#view.view-enter .card:nth-child(4){animation-delay:.09s}
+@keyframes toastIn{from{opacity:0;transform:translate(-50%,12px)}to{opacity:1;transform:translate(-50%,0)}}
+#toast:not(.hidden){animation:toastIn .2s ease both}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  #view.view-enter,#view.view-enter .card,#toast:not(.hidden){animation:none}
+  .btn,.nav-btn,.chip,.att-btn,.role-tabs button,.quick button{transition:none}
+}
 
 /* ---------- Print ---------- */
 @media print{
