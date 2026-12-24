@@ -263,7 +263,7 @@ function renderLogin(errorMsg) {
     : '';
   v.innerHTML =
     '<div class="login-wrap"><div class="login-card">' +
-    '<img src="icon.svg" class="login-logo" alt="">' +
+    '<img src="logo.png" class="login-logo" alt="Sotota logo">' +
     '<h1>' + esc(DB.settings.school) + '</h1>' +
     '<p class="addr">' + esc(DB.settings.address) + '</p>' +
     '<div class="role-tabs">' +

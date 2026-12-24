@@ -1,4 +1,4 @@
-const CACHE = 'sotota-school-v2';
+const CACHE = 'sotota-school-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS = [
   './app.js',
   './manifest.json',
   './icon.svg',
+  './logo.png',
   './icon-192.png',
   './icon-512.png'
 ];
