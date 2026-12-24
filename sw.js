@@ -1,4 +1,4 @@
-const CACHE = 'sotota-school-v5';
+const CACHE = 'sotota-school-v6';
 const ASSETS = [
   './',
   './index.html',

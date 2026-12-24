@@ -65,7 +65,7 @@ function isHandwriting(name) { return /হাতের|handwriting/i.test(name |
 /* একজন শিক্ষার্থীর রেজাল্ট হিসাব। marksForStudent = { বিষয়: {model, sem} } */
 function computeResult(subjects, marksForStudent) {
   const rows = [];
-  let total = 0, pointSum = 0, counted = 0, handwriting = 0, failed = 0;
+  let total = 0, pointSum = 0, counted = 0, subjectCounted = 0, handwriting = 0, failed = 0;
   (subjects || []).forEach((sub) => {
     const m = (marksForStudent || {})[sub.name];
     const has = m && (m.model !== '' && m.model !== null && m.model !== undefined ||
@@ -77,11 +77,11 @@ function computeResult(subjects, marksForStudent) {
     const pct = sub.full > 0 ? (t / sub.full) * 100 : 0;
     const g = gradeFromPercent(pct);
     rows.push({ subject: sub.name, full: sub.full, model, sem, total: t, grade: g.grade, point: g.point });
-    total += t; pointSum += g.point; counted++;
-    if (g.grade === 'F') failed++;
+    total += t; pointSum += g.point; counted++; if (!sub.noFail) subjectCounted++;
+    if (g.grade === 'F' && !sub.noFail) failed++;
     if (isHandwriting(sub.name)) handwriting = t;
   });
-  const hasMarks = counted > 0;
+  const hasMarks = subjectCounted > 0; /* শুধু উপস্থিতির নম্বর থাকলে মেধা নয় (রেজাল্ট সাইটের নিয়ম) */
   return {
     rows, total, handwriting, hasMarks,
     gpa: hasMarks ? Math.round((pointSum / counted) * 100) / 100 : null,
@@ -1557,6 +1557,150 @@ function viewSeat(v) {
   });
 }
 
+/* ---------- শিট থেকে আসল নাম + নম্বর আনা (প্রতি শ্রেণির প্রথম ১০ জন) ---------- */
+/* রেজাল্ট সাইটে ব্যবহৃত একই Published-to-web CSV লিংক */
+const SHEET_CSV_URLS = {
+  "PLAY": "https://docs.google.com/spreadsheets/d/e/2PACX-1vQs8S_0kd7rYL-_vA_yCf0_Tl88x9IjtjATBpK1-WHb8hys3A4_p0BZj_7eB6e6KiTXYAd4zfanrnpZ/pub?gid=2086777979&single=true&output=csv",
+  "NURSERY": "https://docs.google.com/spreadsheets/d/e/2PACX-1vTYu5wEFaXDrvsOdZTLtLap4MQ9eYi3JZNcrZP68cqCMBRW2qRMM8TkWTiCck6woohSxv-MfHiHzjdv/pub?gid=399415292&single=true&output=csv",
+  "CADET-1": "https://docs.google.com/spreadsheets/d/e/2PACX-1vTaZA9p7P4mJbQj-NLY2eefxBVAzWTh50m3mOOILgWxTO4DYstLiqqDsu4RbpsPU6RkYAcilTlEhqU3/pub?gid=1979249842&single=true&output=csv",
+  "CADET-2": "https://docs.google.com/spreadsheets/d/e/2PACX-1vTWJN1Sp7phF_v1EUyx22clg3dD9NRL74MALQiiq9lZ89P0FCE2yusVmw44KmWd5PYQ12iKz5gxpJ_w/pub?gid=537841788&single=true&output=csv",
+  "CADET-3": "https://docs.google.com/spreadsheets/d/e/2PACX-1vT5m4cYtjKnRQi4Eu25ccWCxydQvBJGXZUr2cmwf27NF6YciMTo1KUUe115gxMBE825WxcuIjzpaMJe/pub?gid=522478306&single=true&output=csv",
+  "CADET-4": "https://docs.google.com/spreadsheets/d/e/2PACX-1vRL4AJ1NSGGoyFyaqFgnzMg0bHNiUrc206gbt6aKgf6KkPptVEwzG7N2RSVOnJb-AVtr5hbKJVc6k27/pub?gid=1685673872&single=true&output=csv",
+  "CADET-5": "https://docs.google.com/spreadsheets/d/e/2PACX-1vRiUSpxACED84yjreZ-5l_EJsfzcCeJMYu4hSYwOZD6WPhKasOGezkEH1oZTXtTZ8-XTSPJsunpQPlx/pub?gid=602281528&single=true&output=csv"
+};
+const SHEET_SUBJECT_LABELS = {
+  'bangla': 'বাংলা', 'bangla 1st': 'বাংলা ১ম পত্র', 'bangla 2nd': 'বাংলা ২য় পত্র',
+  'english': 'ইংরেজি', 'english 1st': 'ইংরেজি ১ম পত্র', 'english 2nd': 'ইংরেজি ২য় পত্র',
+  'math': 'গণিত', 'বা.বি.প(bgs)': 'বাংলাদেশ ও বিশ্বপরিচয়', 'science': 'বিজ্ঞান',
+  'islamiat': 'ধর্ম (ইসলাম)', 'hindu dharma 1': 'হিন্দুধর্ম', 'hindu dharma 2': 'হিন্দুধর্ম-২',
+  'gk': 'সাধারণ জ্ঞান', 'word book': 'ওয়ার্ড বুক', 'arabic': 'আরবি', 'quran': 'কুরআন',
+  'hater lekha': 'হাতের লেখা', 'chitro': 'চিত্র'
+};
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = '', inQuotes = false;
+  const s = String(text || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') { field += '"'; i++; } else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === ',') { row.push(field); field = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && s[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
+      row = [];
+    } else field += ch;
+  }
+  row.push(field);
+  if (row.some((c) => c.trim() !== '')) rows.push(row);
+  if (!rows.length) return [];
+  const headers = rows[0].map((h) => h.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase());
+  return rows.slice(1).map((r) => {
+    const obj = {};
+    headers.forEach((h, i) => { if (h) obj[h] = String(r[i] === undefined ? '' : r[i]).trim(); });
+    return obj;
+  });
+}
+function sheetNum(v) {
+  if (v === undefined || v === null || String(v).trim() === '') return '';
+  const n = Number(String(v).replace(/[০-৯]/g, (d) => '০১২৩৪৫৬৭৮৯'.indexOf(d)).replace(/,/g, ''));
+  return isNaN(n) ? '' : n;
+}
+function sheetName(row) {
+  const bnName = row['name bn'] || row['bangla name'] || row['name (bangla)'] || row['নাম'] || '';
+  if (bnName) return bnName;
+  const raw = row['name'] || '';
+  const paren = raw.match(/\(([^)]*[\u0980-\u09FF][^)]*)\)/);
+  return paren ? paren[1].trim() : raw.trim();
+}
+/* শিটের rows থেকে এক শ্রেণির import পরিকল্পনা: বিষয় (পূর্ণমানসহ) + প্রথম ১০ শিক্ষার্থী ও নম্বর */
+function importPlanFromRows(rows, limit) {
+  const lim = limit || 10;
+  const clean = (rows || []).filter((r) => sheetName(r) && sheetNum(r['roll']) !== '');
+  if (!clean.length) throw new Error('শিটে শিক্ষার্থী পাওয়া যায়নি');
+  const keys = [];
+  Object.keys(clean[0]).forEach((h) => {
+    if (h.endsWith(' mt2')) {
+      const key = h.slice(0, -4);
+      if (key && key !== 'grand' && !keys.includes(key)) keys.push(key);
+    }
+  });
+  if (!keys.length) throw new Error('শিটে বিষয়ের কলাম পাওয়া যায়নি');
+  const subjects = keys.map((key) => {
+    let full = 100;
+    for (const r of clean) {
+      const m = sheetNum(r[key + ' max']);
+      if (m !== '' && m > 0) { full = m; break; }
+    }
+    return { key, name: SHEET_SUBJECT_LABELS[key] || key, full };
+  });
+  const hasAttendance = clean.some((r) => sheetNum(r['attendance']) !== '');
+  if (hasAttendance) subjects.push({ key: 'attendance', name: 'উপস্থিতি (শিক্ষক হতে প্রাপ্ত নম্বর)', full: 100, noFail: true });
+  const students = clean.slice(0, lim).map((r) => {
+    const marks = {};
+    subjects.forEach((sub) => {
+      if (sub.key === 'attendance') {
+        const v = sheetNum(r['attendance']);
+        if (v !== '') marks[sub.name] = { model: '', sem: v };
+        return;
+      }
+      const sem = sheetNum(r[sub.key]);
+      const model = sheetNum(r[sub.key + ' mt2']);
+      if (sem !== '' || model !== '') marks[sub.name] = { model, sem };
+    });
+    return {
+      name: sheetName(r), roll: sheetNum(r['roll']),
+      guardian: r['guardian'] || r["father's name"] || r['father name'] || r['father'] || '',
+      mobile: r['mobile'] || r['phone'] || r['guardian mobile'] || '',
+      marks
+    };
+  });
+  return {
+    subjects: subjects.map((s) => (s.noFail ? { name: s.name, full: s.full, noFail: true } : { name: s.name, full: s.full })),
+    students
+  };
+}
+async function importFromSheets(statusEl) {
+  let exam = DB.exams.find((e) => e.id === 'exam1') || DB.exams.find((e) => /৩য়|3rd/i.test(e.name));
+  if (!exam) { exam = { id: 'exam1', name: '৩য় সেমিস্টার পরীক্ষা' }; DB.exams.unshift(exam); }
+  const lines = [], errors = [];
+  let totalStudents = 0;
+  for (const cls of CLASSES) {
+    try {
+      const res = await fetch(SHEET_CSV_URLS[cls], { cache: 'no-store' });
+      if (!res.ok) throw new Error('শিট লোড হয়নি (' + res.status + ')');
+      const plan = importPlanFromRows(parseCSV(await res.text()), 10);
+      DB.subjects[cls] = plan.subjects;
+      const store = marksStore(exam.id, cls);
+      plan.students.forEach((imp) => {
+        let st = DB.students.find((x) => x.cls === cls && Number(x.roll) === Number(imp.roll));
+        if (!st) {
+          st = { id: uid() + cls.replace(/[^A-Z0-9]/g, '') + imp.roll, cls, roll: imp.roll, guardian: '', mobile: '' };
+          DB.students.push(st);
+        }
+        st.name = imp.name;
+        if (imp.guardian) st.guardian = imp.guardian;
+        if (imp.mobile) st.mobile = imp.mobile;
+        delete st.demo;
+        store[st.id] = imp.marks;
+      });
+      totalStudents += plan.students.length;
+      lines.push(cls + ': ' + bn(plan.students.length) + ' জন');
+    } catch (e) {
+      errors.push(cls + ': ' + (e && e.message ? e.message : 'আনা যায়নি'));
+    }
+    if (statusEl) statusEl.textContent = 'আনা হচ্ছে… ' + lines.concat(errors).join(' • ');
+  }
+  if (totalStudents) { saveDB(); renderView(); }
+  const summary = lines.length ? 'আনা হয়েছে — ' + lines.join(', ') : 'কিছুই আনা যায়নি';
+  toast(errors.length ? summary + '। সমস্যা: ' + errors.join('; ') : summary + ' ✓');
+  return { lines, errors, totalStudents };
+}
+
 /* ---------- সেটিংস ---------- */
 function viewSettings(v) {
   const subCls = ui.setSubCls || 'CADET-1';
@@ -1593,8 +1737,12 @@ function viewSettings(v) {
     '<div class="actions"><button class="btn" id="setExport" type="button">ব্যাকআপ Export (JSON)</button>' +
     '<label class="btn btn-secondary" style="cursor:pointer">ব্যাকআপ Import<input type="file" id="setImport" accept=".json,application/json" class="hidden"></label></div>' +
     '<p style="color:var(--muted);font-size:14px">Export করে ফাইলটি রেখে দিন। Import করলে অনলাইনের তথ্য ব্যাকআপের তথ্য দিয়ে বদলে যাবে — সাবধানে করুন।</p></div>' +
+    '<div class="card"><h2>শিট থেকে নাম + নম্বর আনুন</h2>' +
+    '<p style="color:var(--muted)">স্কুলের রেজাল্ট শিট থেকে প্রতি শ্রেণির <strong>প্রথম ১০ জন</strong> আসল শিক্ষার্থীর নাম, রোল ও ৩য় সেমিস্টারের নম্বর (মডেল + সেমিস্টার) অ্যাপে আসবে। বিষয় ও পূর্ণমানও শিট অনুযায়ী বসবে। একই শ্রেণি+রোল থাকলে নতুন না বানিয়ে আগেরটাই আপডেট হবে, অভিভাবক অ্যাকাউন্ট থাকলে তা থাকবে।</p>' +
+    '<div class="actions"><button class="btn" id="setImportSheet" type="button">প্রতি শ্রেণির প্রথম ১০ জন আনুন</button></div>' +
+    '<p id="sheetImportStatus" style="color:var(--muted);font-size:14px"></p></div>' +
     '<div class="card"><h2>ডেমো ডেটা</h2>' +
-    '<p style="color:var(--muted)">টেস্ট করার জন্য ডেমো শিক্ষার্থী/শিক্ষক/প্রশ্ন যোগ হবে (নামে "ডেমো" লেখা থাকবে)। পরে তালিকা থেকে মুছে ফেলুন।</p>' +
+    '<p style="color:var(--muted)">টেস্ট করার জন্য প্রতি শ্রেণিতে ৩ জন করে ডেমো শিক্ষার্থী, শিক্ষক ও প্রশ্ন যোগ হবে (নামে "ডেমো" লেখা থাকবে)। পরে তালিকা থেকে মুছে ফেলুন।</p>' +
     '<div class="actions"><button class="btn btn-secondary" id="setDemo" type="button">ডেমো ডেটা যোগ করুন</button></div></div>';
   document.getElementById('setSaveSchool').addEventListener('click', () => {
     DB.settings.school = document.getElementById('setSchool').value.trim() || DB.settings.school;
@@ -1613,7 +1761,10 @@ function viewSettings(v) {
     const out = [];
     names.forEach((inp, i) => {
       const name = inp.value.trim();
-      if (name) out.push({ name, full: Number(fulls[i].value) || 100 });
+      if (name) {
+        const prev = subs.find((x) => x.name === name);
+        out.push(prev && prev.noFail ? { name, full: Number(fulls[i].value) || 100, noFail: true } : { name, full: Number(fulls[i].value) || 100 });
+      }
     });
     return out;
   };
@@ -1665,6 +1816,15 @@ function viewSettings(v) {
       }
     };
     reader.readAsText(file);
+  });
+  document.getElementById('setImportSheet').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const statusEl = document.getElementById('sheetImportStatus');
+    btn.disabled = true;
+    if (statusEl) statusEl.textContent = 'শিট থেকে আনা হচ্ছে…';
+    try { await importFromSheets(statusEl); }
+    catch (err) { toast('আনা যায়নি — ইন্টারনেট দেখে আবার চেষ্টা করুন'); }
+    btn.disabled = false;
   });
   document.getElementById('setDemo').addEventListener('click', () => {
     if (DB.students.some((x) => x.demo)) return toast('ডেমো ডেটা আগেই যোগ করা আছে');
@@ -1734,5 +1894,5 @@ if (typeof document !== 'undefined') {
 }
 /* Node টেস্টের জন্য */
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { gradeFromPercent, computeResult, meritList, mixSeatStudents, seedDB, BOARD_BOOKS, CLASSES, teacherEmail, guardianEmail, emptyDB };
+  module.exports = { gradeFromPercent, computeResult, meritList, mixSeatStudents, seedDB, BOARD_BOOKS, CLASSES, teacherEmail, guardianEmail, emptyDB, parseCSV, importPlanFromRows };
 }
