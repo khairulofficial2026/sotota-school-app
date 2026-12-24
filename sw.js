@@ -1,4 +1,4 @@
-const CACHE = 'sotota-school-v4';
+const CACHE = 'sotota-school-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -27,8 +27,10 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-  // Firebase SDK (CDN) cache-first — একবার লোড হলে offline-এও অ্যাপ খুলবে
-  if (event.request.url.includes('www.gstatic.com/firebasejs/')) {
+  // Firebase SDK + Google Fonts (CDN) cache-first — একবার লোড হলে offline-এও অ্যাপ খুলবে
+  if (event.request.url.includes('www.gstatic.com/firebasejs/')
+      || event.request.url.includes('fonts.googleapis.com/')
+      || event.request.url.includes('fonts.gstatic.com/')) {
     event.respondWith(
       caches.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
         const copy = res.clone();
