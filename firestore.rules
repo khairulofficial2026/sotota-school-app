@@ -1,0 +1,114 @@
+rules_version = '2';
+
+// Sotota Pre-Cadet School app — Firestore security rules
+// Firebase console > Firestore Database > Rules-এ এই পুরো লেখাটা বসিয়ে Publish করতে হবে।
+// ভূমিকা (role) থাকে users/{uid} ডকে: admin / teacher / guardian
+// অভিভাবক শুধু নিজের সন্তানের তথ্য পড়তে পারবেন; অন্যের নম্বর কখনোই না।
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+    function role() {
+      return signedIn() && exists(userPath()) ? get(userPath()).data.role : '';
+    }
+    function isAdmin() { return role() == 'admin'; }
+    function isTeacher() { return role() == 'teacher'; }
+    function isGuardian() { return role() == 'guardian'; }
+    function staff() { return isAdmin() || isTeacher(); }
+    function myStudentId() { return get(userPath()).data.studentId; }
+    function myClassId() { return get(userPath()).data.classId; }
+    function setupExists() {
+      return exists(/databases/$(database)/documents/settings/setup);
+    }
+    function resultPublished() {
+      return get(/databases/$(database)/documents/settings/main).data.resultPublished == true;
+    }
+
+    // প্রথমবার সেটআপ হয়েছে কিনা — লগইন ছাড়াই শুধু এই ডকটা পড়া যাবে
+    match /settings/setup {
+      allow get: if true;
+      allow create: if signedIn() && !setupExists() && request.resource.data.done == true;
+      allow update, delete: if false;
+    }
+
+    // স্কুলের তথ্য, বিষয়, পরীক্ষা, রেজাল্ট প্রকাশ ON/OFF
+    // বদলাতে পারবেন শুধু অ্যাডমিন (প্রথমবার সেটআপের সময় তৈরি করা যাবে)
+    match /settings/main {
+      allow get: if signedIn();
+      allow create: if isAdmin() || (signedIn() && !setupExists());
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ক্লাস রুটিন — সবাই পড়তে পারবে, অ্যাডমিন/শিক্ষক বদলাতে পারবেন
+    match /routine/main {
+      allow get: if signedIn();
+      allow create: if staff() || (signedIn() && !setupExists());
+      allow update: if staff();
+      allow delete: if false;
+    }
+
+    // অ্যাকাউন্টের ভূমিকা — নিজেরটা নিজে পড়তে পারবে, অ্যাডমিন সব
+    // প্রথম অ্যাডমিন নিজের ডক বানাতে পারবেন শুধু সেটআপ না হয়ে থাকলে
+    match /users/{userId} {
+      allow get: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        || (signedIn() && request.auth.uid == userId
+            && request.resource.data.role == 'admin' && !setupExists());
+      allow update, delete: if isAdmin();
+    }
+
+    // শিক্ষার্থী — অ্যাডমিন/শিক্ষক সব; অভিভাবক শুধু নিজের সন্তান
+    match /students/{studentId} {
+      allow get: if staff() || (isGuardian() && myStudentId() == studentId);
+      allow list, create, update, delete: if staff();
+    }
+
+    // শিক্ষক তালিকা — শুধু অ্যাডমিন/শিক্ষক
+    match /teachers/{teacherId} {
+      allow read, write: if staff();
+    }
+
+    // নোটিশ — সবাই পড়তে পারবে, অ্যাডমিন/শিক্ষক দিতে পারবেন
+    match /notices/{noticeId} {
+      allow read: if signedIn();
+      allow write: if staff();
+    }
+
+    // ডায়েরি — অভিভাবক শুধু নিজের সন্তানের শ্রেণিরটা
+    match /diary/{diaryId} {
+      allow read: if staff() || (isGuardian() && resource.data.classId == myClassId());
+      allow write: if staff();
+    }
+
+    // হাজিরা — অভিভাবক শুধু নিজের সন্তানের শ্রেণিরটা
+    match /attendance/{docId} {
+      allow read: if staff() || (isGuardian() && resource.data.classId == myClassId());
+      allow write: if staff();
+    }
+
+    // নম্বর — অভিভাবক শুধু নিজের সন্তানের, তাও রেজাল্ট প্রকাশ হলেই
+    match /marks/{docId} {
+      allow read: if staff()
+        || (isGuardian() && resource.data.studentId == myStudentId() && resultPublished());
+      allow write: if staff();
+    }
+
+    // প্রশ্ন ব্যাংক — শুধু অ্যাডমিন/শিক্ষক
+    match /questions/{questionId} {
+      allow read, write: if staff();
+    }
+
+    // বাকি সব বন্ধ
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

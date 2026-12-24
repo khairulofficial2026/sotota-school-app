@@ -1,4 +1,4 @@
-const CACHE = 'sotota-school-v3';
+const CACHE = 'sotota-school-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -27,6 +27,17 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  // Firebase SDK (CDN) cache-first — একবার লোড হলে offline-এও অ্যাপ খুলবে
+  if (event.request.url.includes('www.gstatic.com/firebasejs/')) {
+    event.respondWith(
+      caches.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
+        const copy = res.clone();
+        caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+        return res;
+      }))
+    );
+    return;
+  }
   // Network-first so updates show immediately; cache is the offline fallback.
   event.respondWith(
     fetch(event.request)

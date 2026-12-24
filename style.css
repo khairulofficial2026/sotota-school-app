@@ -74,7 +74,7 @@ h1.page-title{font-size:23px;margin:2px 0 4px}
 
 /* Forms */
 label.f{display:block;font-weight:600;margin:10px 0 5px;font-size:15px}
-input[type=text],input[type=number],input[type=tel],input[type=date],input[type=password],select,textarea{
+input[type=text],input[type=email],input[type=number],input[type=tel],input[type=date],input[type=password],select,textarea{
   width:100%;padding:13px 12px;border:1.5px solid var(--line);border-radius:10px;background:#fff;min-height:50px;
 }
 textarea{min-height:84px;resize:vertical}

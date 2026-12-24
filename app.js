@@ -1,12 +1,15 @@
 'use strict';
-/* Sotota Pre-Cadet School — ফ্রি স্কুল অ্যাপ (প্রথম সংস্করণ)
-   সব তথ্য এই ডিভাইসের localStorage-এ থাকে। অনলাইন সিঙ্ক পরের ধাপে। */
+/* Sotota Pre-Cadet School — ফ্রি স্কুল অ্যাপ (অনলাইন সংস্করণ)
+   তথ্য Firebase (Firestore)-এ থাকে — সব ফোনে একই তথ্য, লাইভ সিঙ্ক।
+   অ্যাডমিন/শিক্ষক/অভিভাবক আলাদা অ্যাকাউন্টে লগইন করেন। ফি হিসাব নেই। */
+
+/* Firebase public client config (firebase-config.json-এর একই মান) */
+const FIREBASE_CONFIG = {"apiKey": "AIzaSyBXbj1vXtDaVViw_9f8FZnBW4Vdk9DgsZo", "appId": "1:824777594607:web:34e80a55e2c00129476d1a", "authDomain": "sotota-school-app.firebaseapp.com", "messagingSenderId": "824777594607", "projectId": "sotota-school-app", "storageBucket": "sotota-school-app.firebasestorage.app"};
 
 const CLASSES = ['PLAY', 'NURSERY', 'CADET-1', 'CADET-2', 'CADET-3', 'CADET-4', 'CADET-5'];
 const DAYS = ['শনিবার', 'রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার'];
 const PERIODS = [1, 2, 3, 4, 5, 6];
 const NCTB_URL = 'https://nctb.gov.bd/';
-const LS_KEY = 'sototaSchoolAppV1';
 
 const DEFAULT_SUBJECTS = {
   'PLAY':    [['বাংলা', 100], ['ইংরেজি', 100], ['গণিত', 100], ['ছড়া ও গান', 50], ['হাতের লেখা', 50]],
@@ -151,7 +154,6 @@ function seedDB() {
   return {
     settings: {
       school: 'Sotota Pre-Cadet School', address: 'Nolin Bazar, Gopalpur, Tangail',
-      adminPin: '1234', teacherPin: '1111', guardianPin: '0000',
       resultPublished: false
     },
     subjects, students, routine,
@@ -185,18 +187,280 @@ function seedDB() {
   };
 }
 
-/* ---------- স্টোরেজ ---------- */
-let DB = null;
-function loadDB() {
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (raw) { DB = JSON.parse(raw); return; }
-  } catch (e) { /* নতুন ডেমো ডেটা বসবে */ }
-  DB = seedDB();
-  saveDB();
+/* ---------- অনলাইন ডেটা (Firestore) ----------
+   DB হলো মেমোরিতে থাকা কপি; view গুলো আগের মতোই DB বদলে saveDB() ডাকে,
+   saveDB() বদলানো ডকুমেন্টগুলোই শুধু Firestore-এ পাঠায় (diff sync)।
+   অন্য ফোনের বদল onSnapshot দিয়ে এসে DB আপডেট করে। */
+function emptyDB() {
+  const subjects = {};
+  CLASSES.forEach((c) => { subjects[c] = DEFAULT_SUBJECTS[c].map(([name, full]) => ({ name, full })); });
+  return {
+    settings: { school: 'Sotota Pre-Cadet School', address: 'Nolin Bazar, Gopalpur, Tangail', resultPublished: false },
+    subjects, students: [], teachers: [], attendance: {}, diary: [], notices: [],
+    exams: [{ id: 'exam1', name: '৩য় সেমিস্টার পরীক্ষা' }, { id: 'exam2', name: 'মডেল টেস্ট' }],
+    marks: {}, meritCache: {}, questions: [], routine: {}
+  };
 }
+let DB = emptyDB();
+let fbAuth = null, fbDb = null;
+let setupDone = null; /* null = এখনো জানা যায়নি */
+let firstRunInProgress = false;
+let unsubscribers = [];
+let lastSynced = {}; /* docPath -> JSON (সার্ভারে যা আছে বলে জানি) */
+let syncTimer = null, renderTimer = null;
+let meritTimer = null, meritJobs = {};
+
+function classIdOf(cls) { return String(cls || '').toLowerCase(); }
+function teacherEmail(code) { return 't-' + String(code || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '') + '@sotota.school'; }
+function guardianEmail(cls, roll) { return 'g-' + classIdOf(cls) + '-' + Number(roll) + '@sotota.school'; }
+
+/* DB থেকে Firestore ডকুমেন্টের তালিকা: { path: data } */
+function desiredDocs() {
+  const docs = {};
+  /* settings/main শুধু অ্যাডমিন লিখতে পারবেন (rules) — শিক্ষকের batch-এ রাখলে পুরো সেভ আটকে যাবে */
+  if (session && session.role === 'admin') docs['settings/main'] = {
+    school: DB.settings.school, address: DB.settings.address,
+    resultPublished: !!DB.settings.resultPublished,
+    subjects: DB.subjects, exams: DB.exams
+  };
+  docs['routine/main'] = { routine: DB.routine };
+  DB.students.forEach((st) => { docs['students/' + st.id] = Object.assign({}, st, { classId: st.cls }); });
+  DB.teachers.forEach((t) => { docs['teachers/' + t.id] = Object.assign({}, t); });
+  DB.notices.forEach((n) => { docs['notices/' + n.id] = Object.assign({}, n); });
+  DB.diary.forEach((d) => { docs['diary/' + d.id] = Object.assign({}, d, { classId: d.cls }); });
+  DB.questions.forEach((q) => { docs['questions/' + q.id] = Object.assign({}, q, { classId: q.cls }); });
+  Object.keys(DB.attendance).forEach((key) => {
+    const [date, cls] = key.split('|');
+    const present = {};
+    Object.keys(DB.attendance[key]).forEach((sid) => { present[sid] = DB.attendance[key][sid] === 'P'; });
+    docs['attendance/' + cls + '_' + date] = { classId: cls, date, present };
+  });
+  Object.keys(DB.marks).forEach((examId) => {
+    Object.keys(DB.marks[examId] || {}).forEach((cls) => {
+      Object.keys(DB.marks[examId][cls] || {}).forEach((sid) => {
+        docs['marks/' + examId + '_' + sid] = {
+          examId, classId: cls, studentId: sid, subjects: DB.marks[examId][cls][sid] || {}
+        };
+      });
+    });
+  });
+  return docs;
+}
+const MANAGED_PREFIXES = ['settings/main', 'routine/main', 'students/', 'teachers/', 'notices/', 'diary/', 'questions/', 'attendance/', 'marks/'];
+function isManaged(path) { return MANAGED_PREFIXES.some((p) => path === p || path.startsWith(p)); }
+
 function saveDB() {
-  try { localStorage.setItem(LS_KEY, JSON.stringify(DB)); } catch (e) { toast('ডেটা সেভ করা গেল না — ফোনের জায়গা খালি করুন'); }
+  if (!session || session.role === 'guardian' || !fbDb) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 500);
+}
+async function syncNow() {
+  if (!session || session.role === 'guardian' || !fbDb) return;
+  const desired = desiredDocs();
+  const writes = [], deletes = [];
+  Object.keys(desired).forEach((path) => {
+    const json = JSON.stringify(desired[path]);
+    if (lastSynced[path] !== json) writes.push([path, desired[path], json]);
+  });
+  Object.keys(lastSynced).forEach((path) => {
+    if (isManaged(path) && !(path in desired)) deletes.push(path);
+  });
+  if (!writes.length && !deletes.length) return;
+  /* নম্বর বদলালে ওই পরীক্ষা+শ্রেণির মেধা আবার হিসাব করে marks ডকে বসবে,
+     যাতে অভিভাবক শুধু নিজের ডক পড়েই মেধা দেখতে পান। */
+  writes.forEach(([path, data]) => {
+    if (path.startsWith('marks/')) meritJobs[data.examId + '|' + data.classId] = true;
+  });
+  try {
+    const ops = writes.map(([path, data]) => ({ path, data }))
+      .concat(deletes.map((path) => ({ path, del: true })));
+    for (let i = 0; i < ops.length; i += 400) {
+      const batch = fbDb.batch();
+      ops.slice(i, i + 400).forEach((op) => {
+        const ref = fbDb.doc(op.path);
+        if (op.del) batch.delete(ref); else batch.set(ref, op.data, { merge: true });
+      });
+      await batch.commit();
+    }
+    writes.forEach(([path, , json]) => { lastSynced[path] = json; });
+    deletes.forEach((path) => { delete lastSynced[path]; });
+    if (Object.keys(meritJobs).length) {
+      clearTimeout(meritTimer);
+      meritTimer = setTimeout(recomputeMerits, 700);
+    }
+  } catch (e) {
+    toast('অনলাইনে সেভ করা গেল না — ইন্টারনেট দেখে আবার চেষ্টা করুন');
+  }
+}
+/* মেধা/GPA/মোট হিসাব করে প্রতিটি marks ডকে লিখে দেওয়া (অ্যাডমিন/শিক্ষক) */
+async function recomputeMerits() {
+  const jobs = Object.keys(meritJobs);
+  meritJobs = {};
+  if (!fbDb || !session || session.role === 'guardian') return;
+  for (const job of jobs) {
+    const [examId, cls] = job.split('|');
+    const subjects = DB.subjects[cls] || [];
+    const store = (DB.marks[examId] && DB.marks[examId][cls]) || {};
+    const list = meritList(studentsOf(cls), subjects, store);
+    try {
+      const batch = fbDb.batch();
+      let n = 0;
+      list.forEach((i) => {
+        if (!store[i.student.id]) return;
+        batch.set(fbDb.doc('marks/' + examId + '_' + i.student.id), {
+          merit: i.merit, total: i.hasMarks ? i.total : null,
+          gpa: i.gpa, passed: i.hasMarks ? i.passed : null
+        }, { merge: true });
+        n++;
+      });
+      if (n) await batch.commit();
+    } catch (e) { /* পরের সেভে আবার হবে */ }
+  }
+}
+
+/* অন্য ফোনের বদল এলে আবার আঁকা — নিজের লেখার echo হলে DB একই থাকে,
+   তাই render হয় না (হাজিরার in-place smoothness নষ্ট হয় না)।
+   ফর্মে লিখতে থাকলে render পিছিয়ে যায়, লেখা হারায় না। */
+function scheduleRender() {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    if (!session) return;
+    const a = document.activeElement;
+    if (a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) { scheduleRender(); return; }
+    document.getElementById('schoolName').textContent = DB.settings.school;
+    document.getElementById('schoolAddr').textContent = DB.settings.address;
+    renderView();
+  }, 350);
+}
+function hasLocalChanges(prefix) {
+  if (!session || session.role === 'guardian') return false;
+  const desired = desiredDocs();
+  return Object.keys(desired).some((path) =>
+    (path === prefix || path.startsWith(prefix)) && lastSynced[path] !== JSON.stringify(desired[path]));
+}
+function applyCollection(name, docs) {
+  if (hasLocalChanges(name + '/')) return; /* নিজের unsaved বদল আগে সেভ হোক */
+  /* docs: [{id, data}] — DB-র ওই অংশ বদলে দাও, বদল থাকলে render */
+  const before = JSON.stringify(name === 'marks' ? [DB.marks, DB.meritCache] : DB[name]);
+  if (name === 'attendance') {
+    const att = {};
+    docs.forEach(({ data }) => {
+      const rec = {};
+      Object.keys(data.present || {}).forEach((sid) => { rec[sid] = data.present[sid] ? 'P' : 'A'; });
+      att[data.date + '|' + data.classId] = rec;
+    });
+    DB.attendance = att;
+  } else if (name === 'marks') {
+    const marks = {}, cache = {};
+    docs.forEach(({ data }) => {
+      if (!marks[data.examId]) marks[data.examId] = {};
+      if (!marks[data.examId][data.classId]) marks[data.examId][data.classId] = {};
+      marks[data.examId][data.classId][data.studentId] = data.subjects || {};
+      if (!cache[data.examId]) cache[data.examId] = {};
+      if (!cache[data.examId][data.classId]) cache[data.examId][data.classId] = {};
+      cache[data.examId][data.classId][data.studentId] = {
+        merit: data.merit === undefined ? null : data.merit,
+        total: data.total === undefined ? null : data.total,
+        gpa: data.gpa === undefined ? null : data.gpa,
+        passed: data.passed === undefined ? null : data.passed
+      };
+    });
+    DB.marks = marks;
+    DB.meritCache = cache;
+  } else {
+    DB[name] = docs.map(({ id, data }) => Object.assign({ id }, data));
+  }
+  /* lastSynced হালনাগাদ: সার্ভারের অবস্থাই এখন জানা অবস্থা */
+  const desired = desiredDocs();
+  Object.keys(desired).forEach((path) => {
+    if (path.startsWith(name + '/')) lastSynced[path] = JSON.stringify(desired[path]);
+  });
+  Object.keys(lastSynced).forEach((path) => {
+    if (path.startsWith(name + '/') && !(path in desired)) delete lastSynced[path];
+  });
+  if (JSON.stringify(name === 'marks' ? [DB.marks, DB.meritCache] : DB[name]) !== before) scheduleRender();
+}
+function listenQuery(name, query) {
+  return new Promise((resolve) => {
+    let first = true;
+    const unsub = query.onSnapshot((snap) => {
+      applyCollection(name, snap.docs.map((d) => ({ id: d.id, data: d.data() })));
+      if (first) { first = false; resolve(); }
+    }, () => { if (first) { first = false; resolve(); } });
+    unsubscribers.push(unsub);
+  });
+}
+function listenDoc(path, apply) {
+  return new Promise((resolve) => {
+    let first = true;
+    const unsub = fbDb.doc(path).onSnapshot((snap) => {
+      if (snap.exists) apply(snap.data());
+      if (first) { first = false; resolve(); }
+    }, () => { if (first) { first = false; resolve(); } });
+    unsubscribers.push(unsub);
+  });
+}
+async function attachListeners() {
+  detachListeners();
+  lastSynced = {};
+  const jobs = [];
+  jobs.push(listenDoc('settings/main', (data) => {
+    if (hasLocalChanges('settings/main')) return;
+    const before = JSON.stringify([DB.settings, DB.subjects, DB.exams]);
+    DB.settings = {
+      school: data.school || DB.settings.school,
+      address: data.address || '',
+      resultPublished: !!data.resultPublished
+    };
+    if (data.subjects) DB.subjects = data.subjects;
+    if (data.exams && data.exams.length) DB.exams = data.exams;
+    lastSynced['settings/main'] = JSON.stringify(desiredDocs()['settings/main']);
+    if (JSON.stringify([DB.settings, DB.subjects, DB.exams]) !== before) {
+      scheduleRender();
+      /* রেজাল্ট প্রকাশ হলে অভিভাবকের marks listener আবার চেষ্টা */
+      if (session && session.role === 'guardian' && DB.settings.resultPublished && !ui._marksListening) {
+        ui._marksListening = true;
+        listenQuery('marks', fbDb.collection('marks').where('studentId', '==', session.studentId));
+      }
+    }
+  }));
+  jobs.push(listenDoc('routine/main', (data) => {
+    if (hasLocalChanges('routine/main')) return;
+    const before = JSON.stringify(DB.routine);
+    DB.routine = data.routine || {};
+    lastSynced['routine/main'] = JSON.stringify(desiredDocs()['routine/main']);
+    if (JSON.stringify(DB.routine) !== before) scheduleRender();
+  }));
+  jobs.push(listenQuery('notices', fbDb.collection('notices')));
+  if (session.role === 'guardian') {
+    jobs.push(listenDoc('students/' + session.studentId, (data) => {
+      const before = JSON.stringify(DB.students);
+      DB.students = [Object.assign({ id: session.studentId }, data)];
+      if (JSON.stringify(DB.students) !== before) scheduleRender();
+    }));
+    jobs.push(listenQuery('diary', fbDb.collection('diary').where('classId', '==', session.classId)));
+    jobs.push(listenQuery('attendance', fbDb.collection('attendance').where('classId', '==', session.classId)));
+    if (DB.settings.resultPublished) {
+      ui._marksListening = true;
+      jobs.push(listenQuery('marks', fbDb.collection('marks').where('studentId', '==', session.studentId)));
+    }
+  } else {
+    jobs.push(listenQuery('students', fbDb.collection('students')));
+    jobs.push(listenQuery('teachers', fbDb.collection('teachers')));
+    jobs.push(listenQuery('diary', fbDb.collection('diary')));
+    jobs.push(listenQuery('questions', fbDb.collection('questions')));
+    jobs.push(listenQuery('attendance', fbDb.collection('attendance')));
+    jobs.push(listenQuery('marks', fbDb.collection('marks')));
+  }
+  await Promise.race([
+    Promise.all(jobs),
+    new Promise((r) => setTimeout(r, 8000))
+  ]);
+}
+function detachListeners() {
+  unsubscribers.forEach((u) => { try { u(); } catch (e) {} });
+  unsubscribers = [];
+  ui._marksListening = false;
 }
 function studentsOf(cls) {
   return DB.students.filter((s) => s.cls === cls).sort((a, b) => a.roll - b.roll);
@@ -204,7 +468,7 @@ function studentsOf(cls) {
 function studentById(id) { return DB.students.find((s) => s.id === id); }
 
 /* ---------- সেশন / রোল ---------- */
-let session = null; /* {role:'admin'|'teacher'|'guardian', studentId?} */
+let session = null; /* {role, uid, name, studentId?, classId?, teacherId?} */
 const ROLE_LABEL = { admin: 'অ্যাডমিন', teacher: 'শিক্ষক', guardian: 'অভিভাবক' };
 const NAV = {
   admin:    [['dashboard', 'ড্যাশবোর্ড'], ['students', 'শিক্ষার্থী'], ['teachers', 'শিক্ষক'], ['attendance', 'হাজিরা'],
@@ -250,64 +514,173 @@ function sheetHead(title) {
     '<div class="st">' + esc(title) + '</div></div>';
 }
 
-/* ---------- লগইন ---------- */
+/* ---------- লগইন (Firebase Auth) ---------- */
 let loginRole = 'admin';
-function renderLogin(errorMsg) {
+function renderLoading(msg) {
+  document.getElementById('topbar').classList.add('hidden');
+  document.getElementById('mainNav').classList.add('hidden');
+  document.getElementById('appFooter').classList.add('hidden');
+  document.getElementById('view').innerHTML =
+    '<div class="login-wrap"><div class="login-card">' +
+    '<img src="logo.png" class="login-logo" alt="Sotota logo">' +
+    '<h1>' + esc(DB.settings.school) + '</h1>' +
+    '<p class="addr">' + esc(msg || 'লোড হচ্ছে…') + '</p></div></div>';
+}
+function loginShell(inner) {
   document.getElementById('topbar').classList.add('hidden');
   document.getElementById('mainNav').classList.add('hidden');
   document.getElementById('appFooter').classList.add('hidden');
   const v = document.getElementById('view');
-  const guardianFields = loginRole === 'guardian'
-    ? '<label class="f">শ্রেণি</label><select id="lgCls">' + classOptions('CADET-1') + '</select>' +
-      '<label class="f">রোল নম্বর</label><input type="number" id="lgRoll" inputmode="numeric" placeholder="যেমন: 1">'
-    : '';
   v.innerHTML =
     '<div class="login-wrap"><div class="login-card">' +
     '<img src="logo.png" class="login-logo" alt="Sotota logo">' +
     '<h1>' + esc(DB.settings.school) + '</h1>' +
-    '<p class="addr">' + esc(DB.settings.address) + '</p>' +
+    '<p class="addr">' + esc(DB.settings.address) + '</p>' + inner +
+    '<p style="color:var(--muted);font-size:13.5px;margin:14px 0 0">অনলাইন অ্যাপ — সব ফোনে একই তথ্য দেখা যাবে। প্রথমবার খুলতে ইন্টারনেট লাগবে।</p>' +
+    '</div></div>';
+  return v;
+}
+/* প্রথমবার: অ্যাডমিন অ্যাকাউন্ট খোলা */
+function renderFirstRun(errorMsg) {
+  const v = loginShell(
+    '<div class="demo-hint" style="margin:0 0 6px"><strong>প্রথমবার অ্যাডমিন অ্যাকাউন্ট খুলুন</strong><br>' +
+    'স্কুলের অ্যাডমিন (প্রধান শিক্ষক) নিজের ইমেইল ও পাসওয়ার্ড দিয়ে অ্যাকাউন্ট খুলবেন। ' +
+    'এরপর শিক্ষক ও অভিভাবকদের অ্যাকাউন্ট অ্যাডমিনই খুলে দেবেন।</div>' +
+    '<label class="f">অ্যাডমিনের ইমেইল</label>' +
+    '<input type="email" id="frEmail" autocomplete="email" placeholder="যেমন: headteacher@gmail.com">' +
+    '<label class="f">পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)</label>' +
+    '<input type="password" id="frPass" autocomplete="new-password" placeholder="পাসওয়ার্ড দিন">' +
+    '<label class="f">পাসওয়ার্ড আবার দিন</label>' +
+    '<input type="password" id="frPass2" autocomplete="new-password" placeholder="আবার একই পাসওয়ার্ড">' +
+    (errorMsg ? '<div class="error">' + esc(errorMsg) + '</div>' : '') +
+    '<div class="actions"><button class="btn btn-block" id="frBtn" type="button">অ্যাডমিন অ্যাকাউন্ট খুলুন</button></div>');
+  document.getElementById('frBtn').addEventListener('click', async () => {
+    const email = document.getElementById('frEmail').value.trim();
+    const pass = document.getElementById('frPass').value;
+    const pass2 = document.getElementById('frPass2').value;
+    if (!email || pass.length < 6) return renderFirstRun('ইমেইল ও কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।');
+    if (pass !== pass2) return renderFirstRun('দুইবারের পাসওয়ার্ড মেলেনি।');
+    renderLoading('অ্যাকাউন্ট খোলা হচ্ছে…');
+    firstRunInProgress = true;
+    try {
+      const cred = await fbAuth.createUserWithEmailAndPassword(email, pass);
+      const seed = seedDB();
+      const batch = fbDb.batch();
+      batch.set(fbDb.doc('users/' + cred.user.uid), { role: 'admin', name: 'Admin', email });
+      batch.set(fbDb.doc('settings/setup'), { done: true, createdAt: new Date().toISOString() });
+      batch.set(fbDb.doc('settings/main'), {
+        school: seed.settings.school, address: seed.settings.address,
+        resultPublished: false, subjects: seed.subjects, exams: seed.exams
+      });
+      batch.set(fbDb.doc('routine/main'), { routine: seed.routine });
+      await batch.commit();
+      setupDone = true;
+      firstRunInProgress = false;
+      /* onAuthStateChanged বাকিটা সামলাবে */
+    } catch (e) {
+      firstRunInProgress = false;
+      renderFirstRun(authErrorText(e));
+    }
+  });
+}
+function authErrorText(e) {
+  const code = (e && e.code) || '';
+  if (code.includes('email-already-in-use')) return 'এই ইমেইল/কোড দিয়ে অ্যাকাউন্ট আগেই খোলা আছে।';
+  if (code.includes('invalid-email')) return 'ইমেইল/কোড ঠিকমতো লিখুন।';
+  if (code.includes('weak-password')) return 'PIN/পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
+  if (code.includes('network')) return 'ইন্টারনেট পাওয়া যাচ্ছে না। ইন্টারনেট চালু করে আবার চেষ্টা করুন।';
+  if (code.includes('permission') || code.includes('insufficient')) return 'অনুমতি পাওয়া যায়নি — Firebase rules প্রকাশ করা হয়েছে কিনা দেখুন।';
+  return 'লগইন হয়নি। তথ্য ঠিক আছে কিনা দেখে আবার চেষ্টা করুন।';
+}
+function renderLogin(errorMsg) {
+  if (setupDone === false) return renderFirstRun(errorMsg);
+  const fields = {
+    admin:
+      '<label class="f">অ্যাডমিনের ইমেইল</label>' +
+      '<input type="email" id="lgEmail" autocomplete="email" placeholder="ইমেইল দিন">' +
+      '<label class="f">পাসওয়ার্ড</label>' +
+      '<input type="password" id="lgPass" autocomplete="current-password" placeholder="পাসওয়ার্ড দিন">',
+    teacher:
+      '<label class="f">শিক্ষক কোড</label>' +
+      '<input type="text" id="lgCode" autocomplete="off" placeholder="যেমন: t1 (অ্যাডমিন দেবেন)">' +
+      '<label class="f">৬ সংখ্যার PIN</label>' +
+      '<input type="password" id="lgPin" inputmode="numeric" autocomplete="off" placeholder="PIN দিন">',
+    guardian:
+      '<label class="f">শ্রেণি</label><select id="lgCls">' + classOptions('CADET-1') + '</select>' +
+      '<label class="f">রোল নম্বর</label><input type="number" id="lgRoll" inputmode="numeric" placeholder="যেমন: 1">' +
+      '<label class="f">৬ সংখ্যার PIN</label>' +
+      '<input type="password" id="lgPin" inputmode="numeric" autocomplete="off" placeholder="PIN দিন (স্কুল থেকে দেওয়া)">'
+  };
+  const hints = {
+    admin: 'প্রথমবার খোলা অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিয়ে ঢুকুন।',
+    teacher: 'শিক্ষক কোড ও PIN অ্যাডমিন শিক্ষক তালিকা থেকে খুলে দেবেন।',
+    guardian: 'শ্রেণি, রোল ও ৬ সংখ্যার PIN দিন। PIN স্কুল থেকে দেওয়া হবে।'
+  };
+  const v = loginShell(
     '<div class="role-tabs">' +
     ['admin', 'teacher', 'guardian'].map((r) =>
       '<button type="button" data-role="' + r + '" class="' + (loginRole === r ? 'active' : '') + '">' + ROLE_LABEL[r] + '</button>').join('') +
-    '</div>' + guardianFields +
-    '<label class="f">PIN নম্বর</label>' +
-    '<input type="password" id="lgPin" inputmode="numeric" autocomplete="off" placeholder="PIN দিন">' +
+    '</div>' + fields[loginRole] +
     (errorMsg ? '<div class="error">' + esc(errorMsg) + '</div>' : '') +
     '<div class="actions"><button class="btn btn-block" id="lgBtn" type="button">প্রবেশ করুন</button></div>' +
-    '<div class="demo-hint"><strong>টেস্ট করার PIN:</strong><br>' +
-    'অ্যাডমিন: <strong>1234</strong> &nbsp;•&nbsp; শিক্ষক: <strong>1111</strong><br>' +
-    'অভিভাবক: শ্রেণি + রোল + PIN <strong>0000</strong> (ডেমো শিক্ষার্থী রোল ১–৩)<br>' +
-    'PIN সেটিংস থেকে বদলানো যাবে।</div>' +
-    '<p style="color:var(--muted);font-size:13.5px;margin:14px 0 0">এই সংস্করণে সব তথ্য এই ফোনেই থাকে। অনলাইন সিঙ্ক পরের ধাপে আসবে।</p>' +
-    '</div></div>';
+    '<div class="demo-hint">' + hints[loginRole] + '</div>');
   v.querySelectorAll('.role-tabs button').forEach((b) => {
     b.addEventListener('click', () => { loginRole = b.dataset.role; renderLogin(); });
   });
-  const doLogin = () => {
-    const pin = document.getElementById('lgPin').value.trim();
-    if (loginRole === 'admin' && pin === DB.settings.adminPin) return startSession({ role: 'admin' });
-    if (loginRole === 'teacher' && pin === DB.settings.teacherPin) return startSession({ role: 'teacher' });
-    if (loginRole === 'guardian' && pin === DB.settings.guardianPin) {
-      const cls = document.getElementById('lgCls').value;
-      const roll = Number(document.getElementById('lgRoll').value);
-      const st = DB.students.find((s) => s.cls === cls && s.roll === roll);
-      if (st) return startSession({ role: 'guardian', studentId: st.id });
-      return renderLogin('এই শ্রেণি ও রোলের শিক্ষার্থী পাওয়া যায়নি।');
+  const doLogin = async () => {
+    let email, pass;
+    if (loginRole === 'admin') {
+      email = document.getElementById('lgEmail').value.trim();
+      pass = document.getElementById('lgPass').value;
+    } else if (loginRole === 'teacher') {
+      email = teacherEmail(document.getElementById('lgCode').value);
+      pass = document.getElementById('lgPin').value.trim();
+    } else {
+      const roll = document.getElementById('lgRoll').value;
+      if (!roll) return renderLogin('রোল নম্বর দিন।');
+      email = guardianEmail(document.getElementById('lgCls').value, roll);
+      pass = document.getElementById('lgPin').value.trim();
     }
-    renderLogin('PIN ভুল হয়েছে। আবার চেষ্টা করুন।');
+    if (!email || !pass) return renderLogin('সব তথ্য দিন।');
+    renderLoading('লগইন হচ্ছে…');
+    try {
+      await fbAuth.signInWithEmailAndPassword(email, pass);
+      /* onAuthStateChanged বাকিটা সামলাবে */
+    } catch (e) {
+      renderLogin(authErrorText(e));
+    }
   };
   document.getElementById('lgBtn').addEventListener('click', doLogin);
-  document.getElementById('lgPin').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+  v.querySelectorAll('input').forEach((inp) =>
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); }));
 }
-function startSession(s) {
+/* অ্যাডমিন অন্যের অ্যাকাউন্ট খুললে নিজে লগআউট হয়ে যাবেন না —
+   আলাদা (secondary) Firebase app দিয়ে অ্যাকাউন্ট খোলা হয়। */
+async function createAccountFor(email, pin, userDoc) {
+  const name = 'secondary-' + Date.now();
+  const app2 = firebase.initializeApp(FIREBASE_CONFIG, name);
+  try {
+    const cred = await app2.auth().createUserWithEmailAndPassword(email, pin);
+    await fbDb.doc('users/' + cred.user.uid).set(userDoc);
+    await app2.auth().signOut();
+    return cred.user.uid;
+  } finally {
+    try { await app2.delete(); } catch (e) {}
+  }
+}
+async function startSession(s) {
   session = s;
-  try { sessionStorage.setItem('sototaSession', JSON.stringify(s)); } catch (e) {}
   currentView = 'dashboard';
+  renderLoading('তথ্য লোড হচ্ছে…');
+  await attachListeners();
   renderShell();
 }
-function logout() {
+async function logout() {
+  detachListeners();
   session = null;
-  try { sessionStorage.removeItem('sototaSession'); } catch (e) {}
+  DB = emptyDB();
+  lastSynced = {};
+  try { await fbAuth.signOut(); } catch (e) {}
   renderLogin();
 }
 
@@ -374,7 +747,7 @@ function viewDashboard(v) {
   const latest = DB.notices.slice().sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3);
   const quick = NAV[session.role].filter(([k]) => k !== 'dashboard' && k !== 'settings').slice(0, 10);
   v.innerHTML = pageHead('ড্যাশবোর্ড', 'আজ: ' + fmtDate(todayStr())) +
-    '<div class="notice-bar">ℹ️ এই সংস্করণে তথ্য এই ফোনেই থাকে (অনলাইন সিঙ্ক পরের ধাপে)। ' +
+    '<div class="notice-bar">ℹ️ অনলাইন অ্যাপ — তথ্য সব ফোনে একই দেখা যাবে। ' +
     'রেজাল্ট এখন <strong>' + (DB.settings.resultPublished ? 'প্রকাশিত' : 'অপ্রকাশিত') + '</strong> আছে।</div>' +
     '<div class="grid grid-2">' +
     '<div class="card stat"><div class="num">' + bn(DB.students.length) + '</div><div class="lbl">মোট শিক্ষার্থী</div></div>' +
@@ -436,8 +809,12 @@ function viewStudents(v) {
     '<div><label class="f">খুঁজুন (নাম/রোল)</label><input type="text" id="stSearch" value="' + esc(q) + '"></div></div>' +
     (list.length ? list.map((s) =>
       '<div class="list-item"><div><div class="main">' + esc(s.name) + (s.demo ? ' <span class="badge demo">ডেমো</span>' : '') + '</div>' +
-      '<div class="sub">' + s.cls + ' • রোল ' + bn(s.roll) + ' • অভিভাবক: ' + esc(s.guardian || '-') + ' • ' + bn(s.mobile || '-') + '</div></div>' +
-      '<div class="row shrink" style="flex:none"><button class="btn btn-secondary btn-small" data-edit="' + s.id + '" type="button">বদলান</button>' +
+      '<div class="sub">' + s.cls + ' • রোল ' + bn(s.roll) + ' • অভিভাবক: ' + esc(s.guardian || '-') + ' • ' + bn(s.mobile || '-') +
+      (s.guardianUid ? ' • <span class="badge on">অভিভাবক অ্যাকাউন্ট আছে</span>' : '') + '</div></div>' +
+      '<div class="row shrink" style="flex:none">' +
+      (session.role === 'admin' && !s.guardianUid
+        ? '<button class="btn btn-secondary btn-small" data-gacc="' + s.id + '" type="button">অভিভাবক অ্যাকাউন্ট</button>' : '') +
+      '<button class="btn btn-secondary btn-small" data-edit="' + s.id + '" type="button">বদলান</button>' +
       '<button class="btn btn-danger btn-small" data-del="' + s.id + '" type="button">মুছুন</button></div></div>').join('')
       : '<div class="empty">শিক্ষার্থী নেই</div>') +
     '</div>';
@@ -467,6 +844,20 @@ function viewStudents(v) {
   const cancel = document.getElementById('stCancel');
   if (cancel) cancel.addEventListener('click', () => { ui.stuEdit = null; renderView(); });
   v.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => { ui.stuEdit = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+  v.querySelectorAll('[data-gacc]').forEach((b) => b.addEventListener('click', async () => {
+    const st = studentById(b.dataset.gacc);
+    const pin = prompt(st.name + ' (' + st.cls + ', রোল ' + st.roll + ')-এর অভিভাবকের ৬ সংখ্যার PIN দিন:', '123456');
+    if (pin === null) return;
+    if (!/^\d{6}$/.test(pin.trim())) return toast('PIN ঠিক ৬ সংখ্যার হতে হবে');
+    b.disabled = true; b.textContent = 'খোলা হচ্ছে…';
+    try {
+      const uid2 = await createAccountFor(guardianEmail(st.cls, st.roll), pin.trim(),
+        { role: 'guardian', studentId: st.id, classId: st.cls, name: st.guardian || 'অভিভাবক' });
+      st.guardianUid = uid2;
+      saveDB(); renderView();
+      toast('অভিভাবক অ্যাকাউন্ট খোলা হয়েছে — PIN: ' + pin.trim());
+    } catch (e) { renderView(); toast(authErrorText(e)); }
+  }));
   v.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => {
     const s = studentById(b.dataset.del);
     if (confirm(s.name + ' (' + s.cls + ', রোল ' + s.roll + ') মুছে ফেলবেন?')) {
@@ -483,20 +874,26 @@ function viewTeachers(v) {
     '<div class="card"><h2>' + (edit ? 'শিক্ষক বদলান' : 'নতুন শিক্ষক যোগ করুন') + '</h2>' +
     '<label class="f">নাম</label><input type="text" id="teName" value="' + esc(edit ? edit.name : '') + '">' +
     '<div class="row"><div><label class="f">বিষয়</label><input type="text" id="teSubject" value="' + esc(edit ? edit.subject : '') + '" placeholder="যেমন: গণিত"></div>' +
-    '<div><label class="f">মোবাইল</label><input type="tel" id="teMobile" inputmode="tel" value="' + esc(edit ? edit.mobile : '') + '"></div></div>' +
+    '<div><label class="f">মোবাইল</label><input type="tel" id="teMobile" inputmode="tel" value="' + esc(edit ? edit.mobile : '') + '"></div>' +
+    '<div><label class="f">শিক্ষক কোড (লগইনের জন্য)</label><input type="text" id="teCode" value="' + esc(edit ? edit.code || '' : '') + '" placeholder="যেমন: t1"></div></div>' +
     '<div class="actions"><button class="btn" id="teSave" type="button">' + (edit ? 'সেভ করুন' : 'যোগ করুন') + '</button>' +
     (edit ? '<button class="btn btn-secondary" id="teCancel" type="button">বাতিল</button>' : '') + '</div></div>' +
     '<div class="card"><h2>তালিকা</h2>' +
     (DB.teachers.length ? DB.teachers.map((t) =>
       '<div class="list-item"><div><div class="main">' + esc(t.name) + (t.demo ? ' <span class="badge demo">ডেমো</span>' : '') + '</div>' +
-      '<div class="sub">বিষয়: ' + esc(t.subject || '-') + ' • ' + bn(t.mobile || '-') + '</div></div>' +
-      '<div class="row shrink" style="flex:none"><button class="btn btn-secondary btn-small" data-edit="' + t.id + '" type="button">বদলান</button>' +
+      '<div class="sub">বিষয়: ' + esc(t.subject || '-') + ' • ' + bn(t.mobile || '-') +
+      (t.code ? ' • কোড: ' + esc(t.code) : '') +
+      (t.accountUid ? ' • <span class="badge on">অ্যাকাউন্ট আছে</span>' : '') + '</div></div>' +
+      '<div class="row shrink" style="flex:none">' +
+      (session.role === 'admin' && !t.accountUid
+        ? '<button class="btn btn-secondary btn-small" data-tacc="' + t.id + '" type="button">অ্যাকাউন্ট খুলুন</button>' : '') +
+      '<button class="btn btn-secondary btn-small" data-edit="' + t.id + '" type="button">বদলান</button>' +
       '<button class="btn btn-danger btn-small" data-del="' + t.id + '" type="button">মুছুন</button></div></div>').join('')
       : '<div class="empty">শিক্ষক নেই</div>') + '</div>';
   document.getElementById('teSave').addEventListener('click', () => {
     const name = document.getElementById('teName').value.trim();
     if (!name) return toast('শিক্ষকের নাম দিন');
-    const data = { name, subject: document.getElementById('teSubject').value.trim(), mobile: document.getElementById('teMobile').value.trim() };
+    const data = { name, subject: document.getElementById('teSubject').value.trim(), mobile: document.getElementById('teMobile').value.trim(), code: document.getElementById('teCode').value.trim().toLowerCase() };
     if (edit) { Object.assign(edit, data); delete edit.demo; ui.teaEdit = null; }
     else DB.teachers.push(Object.assign({ id: uid() }, data));
     saveDB(); renderView(); toast('সেভ হয়েছে');
@@ -504,6 +901,21 @@ function viewTeachers(v) {
   const cancel = document.getElementById('teCancel');
   if (cancel) cancel.addEventListener('click', () => { ui.teaEdit = null; renderView(); });
   v.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => { ui.teaEdit = b.dataset.edit; renderView(); window.scrollTo(0, 0); }));
+  v.querySelectorAll('[data-tacc]').forEach((b) => b.addEventListener('click', async () => {
+    const t = DB.teachers.find((x) => x.id === b.dataset.tacc);
+    if (!t.code) return toast('আগে শিক্ষকের কোড বসিয়ে সেভ করুন (যেমন: t1)');
+    const pin = prompt(t.name + '-এর ৬ সংখ্যার PIN দিন (কোড: ' + t.code + '):', '123456');
+    if (pin === null) return;
+    if (!/^\d{6}$/.test(pin.trim())) return toast('PIN ঠিক ৬ সংখ্যার হতে হবে');
+    b.disabled = true; b.textContent = 'খোলা হচ্ছে…';
+    try {
+      const uid2 = await createAccountFor(teacherEmail(t.code), pin.trim(),
+        { role: 'teacher', teacherId: t.id, name: t.name });
+      t.accountUid = uid2;
+      saveDB(); renderView();
+      toast('শিক্ষক অ্যাকাউন্ট খোলা হয়েছে — কোড: ' + t.code + ', PIN: ' + pin.trim());
+    } catch (e) { renderView(); toast(authErrorText(e)); }
+  }));
   v.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => {
     const t = DB.teachers.find((x) => x.id === b.dataset.del);
     if (confirm(t.name + ' মুছে ফেলবেন?')) {
@@ -820,7 +1232,12 @@ function marksheetHTML(student, examId) {
   const all = meritList(studentsOf(student.cls), subjects, store);
   const mine = all.find((i) => i.student.id === student.id);
   const r = mine || computeResult(subjects, store[student.id]);
-  const meritText = !r.hasMarks ? 'নম্বর বসানো হয়নি' : bn(mine.merit);
+  /* অভিভাবক অন্যের নম্বর পড়তে পারেন না — মেধা marks ডকে লেখা থাকে */
+  const cached = DB.meritCache[examId] && DB.meritCache[examId][student.cls] &&
+    DB.meritCache[examId][student.cls][student.id];
+  const meritVal = session && session.role === 'guardian'
+    ? (cached ? cached.merit : null) : (mine ? mine.merit : null);
+  const meritText = !r.hasMarks ? 'নম্বর বসানো হয়নি' : (meritVal === null || meritVal === undefined ? '—' : bn(meritVal));
   return '<div class="sheet print-page">' + sheetHead(examName(examId) + ' — মার্কশিট') +
     '<table style="margin-bottom:12px">' +
     '<tr><td style="width:28%"><strong>শিক্ষার্থীর নাম</strong></td><td>' + esc(student.name) + '</td>' +
@@ -858,15 +1275,17 @@ function viewResult(v) {
     }
     const subjects = DB.subjects[st.cls];
     const store = (DB.marks[examId] && DB.marks[examId][st.cls]) || {};
-    const all = meritList(studentsOf(st.cls), subjects, store);
-    const mine = all.find((i) => i.student.id === st.id);
+    const r0 = computeResult(subjects, store[st.id]);
+    const cached = DB.meritCache[examId] && DB.meritCache[examId][st.cls] &&
+      DB.meritCache[examId][st.cls][st.id];
+    const mine = Object.assign({}, r0, { merit: cached ? cached.merit : null });
     v.innerHTML = pageHead('রেজাল্ট', st.name + ' • ' + st.cls + ' • রোল ' + bn(st.roll)) +
       '<div class="card"><label class="f">পরীক্ষা</label><select id="resExam">' + examOptions(examId) + '</select>' +
       (mine && mine.hasMarks
         ? '<div class="grid grid-3" style="margin-top:14px">' +
           '<div class="stat"><div class="num">' + bn(mine.total) + '</div><div class="lbl">সর্বমোট</div></div>' +
           '<div class="stat"><div class="num">' + bn(mine.gpa.toFixed(2)) + '</div><div class="lbl">GPA</div></div>' +
-          '<div class="stat"><div class="num">' + bn(mine.merit) + '</div><div class="lbl">মেধাক্রম</div></div></div>' +
+          '<div class="stat"><div class="num">' + (mine.merit === null || mine.merit === undefined ? '—' : bn(mine.merit)) + '</div><div class="lbl">মেধাক্রম</div></div></div>' +
           '<div class="table-wrap"><table><tr><th>বিষয়</th><th class="num">মোট</th><th class="num">গ্রেড</th></tr>' +
           mine.rows.map((r) => '<tr><td>' + esc(r.subject) + '</td><td class="num">' + (r.total === null ? '—' : bn(r.total)) +
             '</td><td class="num">' + (r.grade || '—') + '</td></tr>').join('') + '</table></div>'
@@ -1143,17 +1562,16 @@ function viewSettings(v) {
   const subCls = ui.setSubCls || 'CADET-1';
   const subs = DB.subjects[subCls];
   v.innerHTML = pageHead('সেটিংস', '') +
-    '<div class="notice-bar">ℹ️ এই সংস্করণে সব তথ্য এই ফোন/ডিভাইসেই থাকে। ' +
-    'অন্য ফোনে নিতে নিচ থেকে ব্যাকআপ Export করে সেই ফোনে Import করুন। অনলাইন সিঙ্ক পরের ধাপে আসবে।</div>' +
+    '<div class="notice-bar">ℹ️ অনলাইন অ্যাপ — সব তথ্য Firebase-এ থাকে, সব ফোনে একই দেখা যায়। ' +
+    'শিক্ষক ও অভিভাবকদের অ্যাকাউন্ট শিক্ষক/শিক্ষার্থী তালিকা থেকে খুলে দিন।</div>' +
     '<div class="card"><h2>স্কুলের তথ্য</h2>' +
     '<label class="f">স্কুলের নাম</label><input type="text" id="setSchool" value="' + esc(DB.settings.school) + '">' +
     '<label class="f">ঠিকানা</label><input type="text" id="setAddress" value="' + esc(DB.settings.address) + '">' +
     '<div class="actions"><button class="btn" id="setSaveSchool" type="button">সেভ করুন</button></div></div>' +
-    '<div class="card"><h2>PIN বদলান</h2>' +
-    '<div class="row"><div><label class="f">অ্যাডমিন PIN</label><input type="text" inputmode="numeric" id="setAdminPin" value="' + esc(DB.settings.adminPin) + '"></div>' +
-    '<div><label class="f">শিক্ষক PIN</label><input type="text" inputmode="numeric" id="setTeacherPin" value="' + esc(DB.settings.teacherPin) + '"></div>' +
-    '<div><label class="f">অভিভাবক PIN</label><input type="text" inputmode="numeric" id="setGuardianPin" value="' + esc(DB.settings.guardianPin) + '"></div></div>' +
-    '<div class="actions"><button class="btn" id="setSavePins" type="button">PIN সেভ করুন</button></div></div>' +
+    '<div class="card"><h2>অ্যাকাউন্ট</h2>' +
+    '<p style="margin:0">লগইন করা আছে: <strong>' + esc(session.email || session.name || 'অ্যাডমিন') + '</strong></p>' +
+    '<p style="color:var(--muted);font-size:14px">শিক্ষকের অ্যাকাউন্ট: শিক্ষক তালিকায় কোড বসিয়ে "অ্যাকাউন্ট খুলুন"। ' +
+    'অভিভাবকের অ্যাকাউন্ট: শিক্ষার্থী তালিকায় "অভিভাবক অ্যাকাউন্ট"। PIN ভুলে গেলে Firebase console থেকে ওই অ্যাকাউন্ট মুছে আবার খুলতে হবে।</p></div>' +
     '<div class="card"><h2>রেজাল্ট প্রকাশ</h2>' +
     '<p>অভিভাবকদের জন্য রেজাল্ট এখন: <span class="badge ' + (DB.settings.resultPublished ? 'on' : 'off') + '">' +
     (DB.settings.resultPublished ? 'প্রকাশিত' : 'অপ্রকাশিত') + '</span></p>' +
@@ -1171,25 +1589,17 @@ function viewSettings(v) {
     '<div class="actions"><button class="btn" id="setSaveSubs" type="button">বিষয় সেভ করুন</button>' +
     '<button class="btn btn-secondary" id="setAddSub" type="button">বিষয় যোগ করুন</button></div>' +
     '<p style="color:var(--muted);font-size:14px">বিষয়ের নাম বদলালে আগের বসানো নম্বর ওই বিষয়ে দেখা যাবে না — সাবধানে বদলান।</p></div>' +
-    '<div class="card"><h2>ব্যাকআপ (অন্য ফোনে নেওয়ার জন্য)</h2>' +
+    '<div class="card"><h2>ব্যাকআপ</h2>' +
     '<div class="actions"><button class="btn" id="setExport" type="button">ব্যাকআপ Export (JSON)</button>' +
     '<label class="btn btn-secondary" style="cursor:pointer">ব্যাকআপ Import<input type="file" id="setImport" accept=".json,application/json" class="hidden"></label></div>' +
-    '<p style="color:var(--muted);font-size:14px">Export করা ফাইলটি অন্য ফোনে পাঠিয়ে সেখানে Import করলে সব তথ্য চলে যাবে।</p></div>' +
-    '<div class="card"><h2>ডেমো ডেটা রিসেট</h2>' +
-    '<p style="color:var(--muted)">সব তথ্য মুছে আবার ডেমো ডেটা বসবে। আসল তথ্য থাকলে আগে ব্যাকআপ নিন।</p>' +
-    '<div class="actions"><button class="btn btn-danger" id="setReset" type="button">ডেমো ডেটায় ফিরে যান</button></div></div>';
+    '<p style="color:var(--muted);font-size:14px">Export করে ফাইলটি রেখে দিন। Import করলে অনলাইনের তথ্য ব্যাকআপের তথ্য দিয়ে বদলে যাবে — সাবধানে করুন।</p></div>' +
+    '<div class="card"><h2>ডেমো ডেটা</h2>' +
+    '<p style="color:var(--muted)">টেস্ট করার জন্য ডেমো শিক্ষার্থী/শিক্ষক/প্রশ্ন যোগ হবে (নামে "ডেমো" লেখা থাকবে)। পরে তালিকা থেকে মুছে ফেলুন।</p>' +
+    '<div class="actions"><button class="btn btn-secondary" id="setDemo" type="button">ডেমো ডেটা যোগ করুন</button></div></div>';
   document.getElementById('setSaveSchool').addEventListener('click', () => {
     DB.settings.school = document.getElementById('setSchool').value.trim() || DB.settings.school;
     DB.settings.address = document.getElementById('setAddress').value.trim();
     saveDB(); renderShell(); toast('সেভ হয়েছে ✓');
-  });
-  document.getElementById('setSavePins').addEventListener('click', () => {
-    const a = document.getElementById('setAdminPin').value.trim();
-    const t = document.getElementById('setTeacherPin').value.trim();
-    const g = document.getElementById('setGuardianPin').value.trim();
-    if (!a || !t || !g) return toast('সব PIN দিন');
-    DB.settings.adminPin = a; DB.settings.teacherPin = t; DB.settings.guardianPin = g;
-    saveDB(); toast('PIN বদলানো হয়েছে ✓');
   });
   document.getElementById('setToggleResult').addEventListener('click', () => {
     DB.settings.resultPublished = !DB.settings.resultPublished;
@@ -1226,7 +1636,8 @@ function viewSettings(v) {
     saveDB(); renderView();
   }));
   document.getElementById('setExport').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(DB, null, 2)], { type: 'application/json' });
+    const copy = Object.assign({}, DB); delete copy.meritCache;
+    const blob = new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'sotota-school-backup-' + todayStr() + '.json';
@@ -1244,8 +1655,10 @@ function viewSettings(v) {
       try {
         const data = JSON.parse(reader.result);
         if (!data.settings || !Array.isArray(data.students) || !data.subjects) throw new Error('bad');
-        if (!confirm('ব্যাকআপের তথ্য বসালে এই ফোনের বর্তমান তথ্য বদলে যাবে। ঠিক আছে?')) return;
-        DB = data;
+        if (!confirm('ব্যাকআপ বসালে অনলাইনের বর্তমান তথ্য বদলে যাবে। ঠিক আছে?')) return;
+        DB = Object.assign(emptyDB(), data);
+        delete DB.settings.adminPin; delete DB.settings.teacherPin; delete DB.settings.guardianPin;
+        DB.meritCache = {};
         saveDB(); renderShell(); toast('ব্যাকআপ বসানো হয়েছে ✓');
       } catch (err) {
         toast('এই ফাইলটি সঠিক ব্যাকআপ নয়');
@@ -1253,34 +1666,73 @@ function viewSettings(v) {
     };
     reader.readAsText(file);
   });
-  document.getElementById('setReset').addEventListener('click', () => {
-    if (!confirm('সব তথ্য মুছে ডেমো ডেটা বসবে। নিশ্চিত?')) return;
-    DB = seedDB();
-    saveDB(); renderShell(); toast('ডেমো ডেটা বসানো হয়েছে');
+  document.getElementById('setDemo').addEventListener('click', () => {
+    if (DB.students.some((x) => x.demo)) return toast('ডেমো ডেটা আগেই যোগ করা আছে');
+    const seed = seedDB();
+    DB.students = DB.students.concat(seed.students);
+    DB.teachers = DB.teachers.concat(seed.teachers);
+    DB.questions = DB.questions.concat(seed.questions);
+    if (!DB.notices.length) DB.notices = seed.notices;
+    saveDB(); renderView(); toast('ডেমো ডেটা যোগ হয়েছে');
   });
 }
 
 /* ---------- শুরু ---------- */
-function init() {
-  loadDB();
+async function init() {
   document.getElementById('logoutBtn').addEventListener('click', logout);
-  let saved = null;
-  try { saved = JSON.parse(sessionStorage.getItem('sototaSession') || 'null'); } catch (e) {}
-  if (saved && saved.role && NAV[saved.role] &&
-      (saved.role !== 'guardian' || studentById(saved.studentId))) {
-    session = saved;
-    renderShell();
-  } else {
-    renderLogin();
-  }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
+  if (typeof firebase === 'undefined') {
+    renderLoading('অ্যাপ লোড হয়নি — ইন্টারনেট চালু করে আবার খুলুন।');
+    return;
+  }
+  firebase.initializeApp(FIREBASE_CONFIG);
+  fbAuth = firebase.auth();
+  fbDb = firebase.firestore();
+  try { await fbDb.enablePersistence({ synchronizeTabs: true }); } catch (e) { /* offline cache না হলেও চলবে */ }
+  renderLoading('লোড হচ্ছে…');
+  try {
+    const setupSnap = await fbDb.doc('settings/setup').get();
+    setupDone = setupSnap.exists;
+  } catch (e) {
+    setupDone = true; /* rules প্রকাশ না হলে login screen দেখাবে */
+  }
+  fbAuth.onAuthStateChanged(async (user) => {
+    if (!user) {
+      if (session) { detachListeners(); session = null; }
+      renderLogin();
+      return;
+    }
+    if (session && session.uid === user.uid) return;
+    renderLoading('তথ্য লোড হচ্ছে…');
+    try {
+      let snap = await fbDb.doc('users/' + user.uid).get();
+      /* প্রথমবার অ্যাকাউন্ট খোলার সময় users ডক লেখা শেষ হওয়া পর্যন্ত অপেক্ষা */
+      for (let i = 0; !snap.exists && firstRunInProgress && i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        snap = await fbDb.doc('users/' + user.uid).get();
+      }
+      if (!snap.exists) {
+        await fbAuth.signOut();
+        renderLogin('এই অ্যাকাউন্টের অনুমতি নেই। স্কুলের অ্যাডমিনের সঙ্গে যোগাযোগ করুন।');
+        return;
+      }
+      const u = snap.data();
+      setupDone = true;
+      await startSession({
+        role: u.role, uid: user.uid, email: user.email, name: u.name || '',
+        studentId: u.studentId || null, classId: u.classId || null, teacherId: u.teacherId || null
+      });
+    } catch (e) {
+      renderLogin(authErrorText(e));
+    }
+  });
 }
 if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', init);
 }
 /* Node টেস্টের জন্য */
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { gradeFromPercent, computeResult, meritList, mixSeatStudents, seedDB, BOARD_BOOKS, CLASSES };
+  module.exports = { gradeFromPercent, computeResult, meritList, mixSeatStudents, seedDB, BOARD_BOOKS, CLASSES, teacherEmail, guardianEmail, emptyDB };
 }
